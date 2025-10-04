@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Carte Climat – MVP • Étape 2 (Pluie IMERG)</title>
+
+  <!-- Leaflet CSS -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin="anonymous"
+  />
+
+  <style>
+    html, body, #map {
+      height: 100%;
+      margin: 0;
+    }
+    .control-pane {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      z-index: 1000;
+      background: rgba(255,255,255,0.95);
+      border-radius: 12px;
+      padding: 10px 12px;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.15);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji","Segoe UI Emoji";
+      width: 300px;
+    }
+    .control-pane h3 {
+      margin: 0 0 6px 0;
+      font-size: 16px;
+    }
+    .row { margin: 6px 0; }
+    .small { font-size: 12px; opacity: .8; }
+    .slider { width: 100%; }
+    .chip {
+      display: inline-block;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: #f1f5f9;
+      border: 1px solid #e2e8f0;
+      font-size: 12px;
+      margin-left: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div class="control-pane">
+    <h3>Couche météo</h3>
+
+    <div class="row">
+      <label>
+        <input id="toggle-precip" type="checkbox" />
+        Afficher la <strong>Pluie (IMERG 30 min)</strong>
+      </label>
+      <span id="time-chip" class="chip small" title="Horodatage de la couche"></span>
+    </div>
+
+    <div class="row">
+      <label for="opacity">Opacité</label>
+      <input id="opacity" class="slider" type="range" min="0" max="100" value="70" />
+    </div>
+
+    <div class="row small">
+      Astuce : zoomez/dézoomez. Les tuiles GIBS sont moins détaillées que le fond OSM (niveau max variable selon la couche).
+    </div>
+  </div>
+
+  <!-- Leaflet JS -->
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin="anonymous"
+  ></script>
+
+  <script>
+    // 1) Carte de base
+    const map = L.map('map').setView([5.345, -4.024], 12); // Abidjan approximatif
+
+    // Fond OpenStreetMap
+    const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; Contributeurs <a href="https://osm.org">OpenStreetMap</a>',
+      maxZoom: 19
+    }).addTo(map);
+
+    // Localisation (si dispo)
+    if ('geolocation' in navigator) {
+      navigator.geolocation.getCurrentPosition(pos => {
+        const { latitude, longitude } = pos.coords;
+        L.marker([latitude, longitude]).addTo(map).bindPopup('Vous êtes ici');
+        map.setView([latitude, longitude], 13);
+      }, err => console.warn('Géolocalisation refusée/indispo:', err.message), { enableHighAccuracy: true });
+    }
+
+    // 2) Couche Pluie (IMERG 30 min) via GIBS WMS
+    //    Doc GIBS WMTS/WMS: https://nasa-gibs.github.io/gibs-api-docs/access-basics/
+    //    Endpoint WMS (Web Mercator): https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi?
+    const GIBS_WMS = 'https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi?';
+
+    // Arrondi à la demi-heure précédente en UTC, format ISO 8601 (YYYY-MM-DDTHH:MM:SSZ)
+    function lastHalfHourISO() {
+      const now = new Date();
+      // Convert to UTC components
+      const year = now.getUTCFullYear();
+      const month = now.getUTCMonth(); // 0-based
+      const day = now.getUTCDate();
+      const hours = now.getUTCHours();
+      const minutes = now.getUTCMinutes();
+      const roundedMinutes = minutes < 30 ? 0 : 30;
+      const dt = new Date(Date.UTC(year, month, day, hours, roundedMinutes, 0));
+      // Reculer d'une tranche si on est exactement sur la demi-heure pour éviter l'absence de données
+      const safeDt = (minutes === roundedMinutes) ? new Date(dt.getTime() - 30 * 60 * 1000) : dt;
+      return safeDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    // State
+    let precipLayer = null;
+
+    function makePrecipLayer(isoTime) {
+      // Leaflet sait faire du WMS tuile par tuile via L.tileLayer.wms
+      return L.tileLayer.wms(GIBS_WMS, {
+        layers: 'IMERG_Precipitation_Rate_30min', // Identifiant de couche GIBS
+        format: 'image/png',
+        transparent: true,
+        styles: '',
+        version: '1.3.0',
+        uppercase: true,   // Force les clés WMS en MAJUSCULES (ex: TIME)
+        time: isoTime,     // Paramètre temporel WMS
+        tileSize: 256,
+        crossOrigin: true,
+        opacity: document.getElementById('opacity').value / 100,
+        // Conseillé: limiter le zoom où il existe des tuiles GIBS (beaucoup de couches ~0..9)
+        minZoom: 0,
+        maxZoom: 9
+      });
+    }
+
+    // UI
+    const toggle = document.getElementById('toggle-precip');
+    const opacity = document.getElementById('opacity');
+    const timeChip = document.getElementById('time-chip');
+
+    function updateTimeChip(iso) {
+      // Affiche au format local
+      const when = new Date(iso);
+      timeChip.textContent = isNaN(when) ? '' : when.toLocaleString();
+      timeChip.style.display = isNaN(when) ? 'none' : 'inline-block';
+    }
+
+    function enablePrecip() {
+      const iso = lastHalfHourISO();
+      updateTimeChip(iso);
+      precipLayer = makePrecipLayer(iso).addTo(map);
+    }
+    function disablePrecip() {
+      if (precipLayer) {
+        map.removeLayer(precipLayer);
+        precipLayer = null;
+      }
+      timeChip.style.display = 'none';
+    }
+
+    toggle.addEventListener('change', (e) => {
+      if (e.target.checked) enablePrecip();
+      else disablePrecip();
+    });
+
+    opacity.addEventListener('input', (e) => {
+      const value = +e.target.value / 100;
+      if (precipLayer) precipLayer.setOpacity(value);
+    });
+
+    // Option: Refresh auto toutes les 30 min pour rester proche du "now"
+    setInterval(() => {
+      if (!precipLayer) return;
+      const iso = lastHalfHourISO();
+      updateTimeChip(iso);
+      // Met à jour le paramètre TIME ; Leaflet L.TileLayer.WMS expose setParams
+      if (precipLayer.setParams) precipLayer.setParams({ time: iso }, false);
+    }, 30 * 60 * 1000);
+  </script>
+</body>
+</html>
